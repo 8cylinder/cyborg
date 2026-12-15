@@ -1,0 +1,381 @@
+"""Tests for static bash completion generation and installation."""
+
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+import click
+import pytest
+from click.testing import CliRunner
+
+from cyborg import completions
+from cyborg.cli import AppGroup, main
+from cyborg.completions import (
+    _bash_version,
+    completion_path,
+    generate_bash,
+    install_bash_completion,
+)
+
+
+def _make_custom_group() -> click.Group:
+    @click.group(cls=AppGroup, name="myapp")
+    @click.option("--top", is_flag=True)
+    def app() -> None:
+        pass
+
+    @app.command("pick")
+    @click.option("--choice", type=click.Choice(["alpha", "beta gamma"]))
+    @click.option("--path", "path_opt", type=click.Path())
+    @click.option("--dir", "dir_opt", type=click.Path(file_okay=False))
+    @click.option("--file", "file_opt", type=click.File())
+    @click.option("--pair", nargs=2)
+    @click.option("--tuple", type=(str, int))
+    @click.option("--multi", multiple=True)
+    @click.option("-c", "--count", count=True)
+    @click.option("--flag", is_flag=True)
+    @click.option("--secret", hidden=True)
+    @click.option("--when", type=click.DateTime())
+    @click.argument("mode", type=click.Choice(["fast", "slow"]))
+    @click.argument("dest", type=click.Path(file_okay=False))
+    @click.argument("rest", nargs=-1, type=click.Choice(["r1", "r2"]))
+    def pick() -> None:
+        pass
+
+    @app.group("nested")
+    def nested() -> None:
+        pass
+
+    @nested.command("leaf")
+    def leaf() -> None:
+        pass
+
+    @app.command("hidden-cmd", hidden=True)
+    def hidden_cmd() -> None:
+        pass
+
+    return app
+
+
+def _run_completion(
+    script: Path,
+    func: str,
+    words: list[str],
+    cword: int,
+    cwd: Path | None = None,
+) -> list[str]:
+    words_bash = " ".join(shlex.quote(word) for word in words)
+    code = (
+        f"source {shlex.quote(str(script))}\n"
+        f"COMP_WORDS=({words_bash})\n"
+        f"COMP_CWORD={cword}\n"
+        f"{func}\n"
+        'printf "%s\\n" "${COMPREPLY[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=cwd,
+    )
+    assert result.returncode == 0, result.stderr
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def _write_script(tmp_path: Path) -> Path:
+    group = _make_custom_group()
+    script = generate_bash(group, "myapp", "1.2.3")
+    path = tmp_path / "myapp.bash"
+    path.write_text(script)
+    return path
+
+
+def test_destination_precedence(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = isolated_home.parent / "first"
+    second = isolated_home.parent / "second"
+    monkeypatch.setenv("BASH_COMPLETION_USER_DIR", f":{first}:{second}")
+    path = completion_path("cyborg")
+    assert (
+        path
+        == (first / "bash-completion" / "completions" / "cyborg.bash").resolve()
+    )
+
+    monkeypatch.setenv("BASH_COMPLETION_USER_DIR", "")
+    path = completion_path("cyborg")
+    assert (
+        path
+        == (
+            isolated_home.parent
+            / "xdg_data"
+            / "bash-completion"
+            / "completions"
+            / "cyborg.bash"
+        ).resolve()
+    )
+
+    monkeypatch.delenv("XDG_DATA_HOME")
+    path = completion_path("cyborg")
+    assert (
+        path
+        == (
+            isolated_home
+            / ".local"
+            / "share"
+            / "bash-completion"
+            / "completions"
+            / "cyborg.bash"
+        ).resolve()
+    )
+
+
+def test_install_creates_parents_and_overwrites(
+    isolated_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = completion_path("cyborg")
+    assert not target.parent.exists()
+    returned = install_bash_completion(main, "cyborg", "9.9.9")
+    captured = capsys.readouterr()
+    assert returned == target
+    assert target.parent.is_dir()
+    assert captured.out == f"{target}\n"
+    assert "source " in captured.err
+    assert target.read_text().startswith("# Bash completion for cyborg")
+
+    target.write_text("old content")
+    os.chmod(target, 0o600)
+    install_bash_completion(main, "cyborg", "9.9.9")
+    capsys.readouterr()
+    assert target.read_text().startswith("# Bash completion for cyborg")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_cli_completions_option(isolated_home: Path) -> None:
+    result = CliRunner().invoke(main, ["--completions"])
+    assert result.exit_code == 0
+    target = completion_path("cyborg")
+    assert result.stdout == f"{target}\n"
+    assert "source " in result.stderr
+    assert target.exists()
+
+
+def test_generate_script_header_and_syntax(tmp_path: Path) -> None:
+    script_path = _write_script(tmp_path)
+    script = script_path.read_text()
+    assert "myapp" in script.splitlines()[0]
+    assert "1.2.3" in script.splitlines()[0]
+    assert "Generated by" in script
+    assert (
+        "complete -o nosort -o bashdefault -o default -F _myapp_complete myapp"
+    ) in script
+    check = subprocess.run(
+        ["bash", "-n", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check.returncode == 0, check.stderr
+
+
+def test_subcommand_and_nested_completion(tmp_path: Path) -> None:
+    script = _write_script(tmp_path)
+    assert _run_completion(script, "_myapp_complete", ["myapp", ""], 1) == [
+        "pick",
+        "nested",
+    ]
+    assert _run_completion(
+        script, "_myapp_complete", ["myapp", "nested", ""], 2
+    ) == ["leaf"]
+    assert _run_completion(
+        script, "_myapp_complete", ["myapp", "nested", "leaf", "--"], 3
+    ) == ["--help"]
+
+
+def test_option_and_short_option_completion(tmp_path: Path) -> None:
+    script = _write_script(tmp_path)
+    long_opts = _run_completion(
+        script, "_myapp_complete", ["myapp", "pick", "--"], 2
+    )
+    assert "--choice" in long_opts
+    assert "--path" in long_opts
+    assert "--dir" in long_opts
+    assert "--file" in long_opts
+    assert "--pair" in long_opts
+    assert "--tuple" in long_opts
+    assert "--multi" in long_opts
+    assert "--count" in long_opts
+    assert "--flag" in long_opts
+    assert "--when" in long_opts
+    assert "--help" in long_opts
+    assert "--secret" not in long_opts
+    assert "--top" not in long_opts
+
+    short_opts = _run_completion(
+        script, "_myapp_complete", ["myapp", "pick", "-"], 2
+    )
+    assert "-c" in short_opts
+    assert "-h" in short_opts
+
+
+def test_choice_and_equals_value_completion(tmp_path: Path) -> None:
+    script = _write_script(tmp_path)
+    values = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "--choice", ""],
+        3,
+    )
+    assert values == ["alpha", "beta gamma"]
+    eq_values = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "--choice="],
+        2,
+    )
+    assert eq_values == [
+        "--choice=alpha",
+        "--choice=beta gamma",
+    ]
+    assert "compopt -o nospace" in script.read_text()
+
+
+def test_path_and_directory_completion(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "afile.txt").write_text("x")
+    (work / "adir").mkdir()
+    script = _write_script(tmp_path)
+    files = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "--path", "a"],
+        3,
+        cwd=work,
+    )
+    assert "afile.txt" in files
+    dirs = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "--dir", ""],
+        3,
+        cwd=work,
+    )
+    assert dirs == ["adir"]
+    file_opt = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "--file", "a"],
+        3,
+        cwd=work,
+    )
+    assert "afile.txt" in file_opt
+
+
+def test_positional_completion_and_double_dash(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "adir").mkdir()
+    script = _write_script(tmp_path)
+    modes = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", ""],
+        2,
+        cwd=work,
+    )
+    assert modes == ["fast", "slow"]
+    dests = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "fast", ""],
+        3,
+        cwd=work,
+    )
+    assert dests == ["adir"]
+    rest = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "fast", "adir", ""],
+        4,
+        cwd=work,
+    )
+    assert rest == ["r1", "r2"]
+    after_dash = _run_completion(
+        script,
+        "_myapp_complete",
+        ["myapp", "pick", "--", "--"],
+        3,
+        cwd=work,
+    )
+    assert "--help" not in after_dash
+    assert "--choice" not in after_dash
+
+
+def test_nargs_tuple_multiple_count_do_not_crash(tmp_path: Path) -> None:
+    script = _write_script(tmp_path)
+    for words, cword in [
+        (["myapp", "pick", "--pair", ""], 3),
+        (["myapp", "pick", "--pair", "one", ""], 4),
+        (["myapp", "pick", "--tuple", ""], 3),
+        (["myapp", "pick", "--tuple", "one", ""], 4),
+        (["myapp", "pick", "--multi", ""], 3),
+        (["myapp", "pick", "--count", "--"], 3),
+        (["myapp", "pick", "--flag", "--"], 3),
+        (["myapp", "pick", "--when", ""], 3),
+        (["myapp", "pick", "--opt=unknown"], 2),
+    ]:
+        _run_completion(script, "_myapp_complete", words, cword)
+
+
+def test_bash_version_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(*args: object, **kwargs: object) -> object:
+        return subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="4.3\n", stderr=""
+        )
+
+    monkeypatch.setattr(completions.subprocess, "run", fake_run)
+    assert _bash_version("/bin/bash") == (4, 3)
+
+    def bad_run(*args: object, **kwargs: object) -> object:
+        return subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="nope", stderr=""
+        )
+
+    monkeypatch.setattr(completions.subprocess, "run", bad_run)
+    assert _bash_version("/bin/bash") is None
+
+    def raising_run(*args: object, **kwargs: object) -> object:
+        raise OSError("missing")
+
+    monkeypatch.setattr(completions.subprocess, "run", raising_run)
+    assert _bash_version("/bin/bash") is None
+
+
+def test_old_bash_and_missing_bash_warnings(
+    isolated_home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(completions, "_bash_version", lambda _bash: (3, 2))
+    target = install_bash_completion(main, "cyborg", "1.0.0")
+    captured = capsys.readouterr()
+    assert target.exists()
+    assert "bash 3.2" in captured.err
+    assert "4.4" in captured.err
+    assert captured.out == f"{target}\n"
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    install_bash_completion(main, "cyborg", "1.0.0")
+    captured = capsys.readouterr()
+    assert "bash was not found" in captured.err
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/bin/bash")
+    monkeypatch.setattr(completions, "_bash_version", lambda _bash: None)
+    install_bash_completion(main, "cyborg", "1.0.0")
+    captured = capsys.readouterr()
+    assert "could not determine" in captured.err

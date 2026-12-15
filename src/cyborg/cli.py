@@ -1,21 +1,98 @@
+"""Command-line interface for cyborg."""
+
+from typing import Any
+
 import click
-from importlib.metadata import version
-from .cyborg import Borg, show_config_info, copy_default_config
+
+from .completions import completions_callback
+from .cyborg import (
+    Borg,
+    CyborgError,
+    config_path,
+    copy_default_config,
+    show_config_info,
+)
 
 
-CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help'])
+def config_callback(
+    ctx: click.Context, _param: click.Parameter, value: bool
+) -> None:
+    """Print the effective config file path and exit."""
+    if not value or ctx.resilient_parsing:
+        return
+    click.echo(str(config_path()))
+    ctx.exit()
 
-@click.group(context_settings=CONTEXT_SETTINGS)
-@click.version_option(version('cyborg'), '-V', '--version')
+
+def _context_settings(kwargs: dict[str, object]) -> dict[str, Any]:
+    """Return Click context settings with shared help option names."""
+    raw = kwargs.pop("context_settings", None)
+    settings: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+    settings.setdefault("help_option_names", ["-h", "--help"])
+    return settings
+
+
+class AppCommand(click.Command):
+    """Click command that supports both -h and --help."""
+
+    def __init__(
+        self,
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        settings = _context_settings(kwargs)
+        super().__init__(*args, context_settings=settings, **kwargs)
+
+
+class AppGroup(click.Group):
+    """Click group with shared help options and child classes."""
+
+    command_class = AppCommand
+    group_class = type
+
+    def __init__(
+        self,
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        settings = _context_settings(kwargs)
+        super().__init__(*args, context_settings=settings, **kwargs)
+
+    def invoke(self, ctx: click.Context) -> None:
+        """Run the group and turn reported errors into exit code 1."""
+        try:
+            super().invoke(ctx)
+        except CyborgError:
+            ctx.exit(1)
+
+
+@click.group(cls=AppGroup, name="cyborg", no_args_is_help=True)
+@click.version_option(package_name="cyborg", prog_name="cyborg")
+@click.option(
+    "--config",
+    is_flag=True,
+    is_eager=True,
+    expose_value=False,
+    callback=config_callback,
+    help="Print the config file path and exit.",
+)
+@click.option(
+    "--completions",
+    is_flag=True,
+    is_eager=True,
+    expose_value=False,
+    callback=completions_callback,
+    help="Write bash completions and exit.",
+)
 def main() -> None:
-    """Backup using Borg
+    """Backup using Borg.
 
     \b
     https://borgbackup.readthedocs.io
     https://github.com/borgbackup
 
     Config is loaded from (in order): ~/.config/cyborg/, ~/.cyborg/,
-    or a .cyborg/ directory in the project root.
+    or the bundled default config.
 
     \b
     Initial setup:
@@ -30,35 +107,47 @@ def main() -> None:
 
 
 @main.command()
-@click.argument('name')
-@click.option('-d', '--dry-run', is_flag=True, default=False)
+@click.argument("name")
+@click.option(
+    "-d",
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Simulate the backup without writing to the repository.",
+)
 def run(name: str, dry_run: bool) -> None:
-    """Run the backup."""
+    """Run the backup and prune for profile NAME."""
     borg = Borg(dry_run=dry_run, backup_name=name)
     borg.run()
 
 
 @main.command()
-@click.argument('name')
-@click.option('-d', '--dry-run', is_flag=True, default=False)
+@click.argument("name")
+@click.option(
+    "-d",
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Simulate pruning without changing the repository.",
+)
 def prune(name: str, dry_run: bool) -> None:
-    """Prune the repo."""
+    """Prune old archives for profile NAME."""
     borg = Borg(dry_run=dry_run, backup_name=name)
     borg.prune()
 
 
 @main.command()
-@click.argument('name')
+@click.argument("name")
 def status(name: str) -> None:
-    """Check the backup."""
+    """List archives and useful commands for profile NAME."""
     borg = Borg(backup_name=name)
     borg.status()
 
 
 @main.command()
-@click.argument('name')
+@click.argument("name")
 def extras(name: str) -> None:
-    """Output extra commands to copy and paste in the terminal."""
+    """Output extra commands for profile NAME to copy and paste."""
     borg = Borg(backup_name=name)
     borg.extras()
 
@@ -71,8 +160,7 @@ def config(ctx: click.Context) -> None:
         show_config_info()
 
 
-@config.command('copy')
+@config.command("copy")
 def config_copy() -> None:
     """Install the default config to ~/.config/cyborg/."""
     copy_default_config()
-
