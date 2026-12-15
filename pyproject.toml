@@ -1,21 +1,37 @@
 [project]
 name = "cyborg"
 version = "0.1.2"
-description = "Add your description here"
+description = "A Python wrapper around BorgBackup that automates backups via a simple CLI."
 readme = "README.md"
 authors = [
     { name = "Sheldon McGrandle", email = "developer@8cylinder.com" }
 ]
+license = "GPL-2.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "click>=8.3.1",
     "platformdirs>=4.9.4",
-    "ruff>=0.15.7",
-    "ty>=0.0.24",
 ]
 
 [project.scripts]
 cyborg = "cyborg:main"
+
+[project.urls]
+Homepage = "https://github.com/8cylinder/cyborg"
+Repository = "https://github.com/8cylinder/cyborg"
+Issues = "https://github.com/8cylinder/cyborg/issues"
+
+[dependency-groups]
+dev = [
+    "myst-parser",
+    "pytest>=8",
+    "pytest-cov>=6",
+    "ruff",
+    "sphinx>=9",
+    "sphinx-click>=6",
+    "ty",
+]
 
 [build-system]
 requires = ["uv_build>=0.10.11,<0.11.0"]
@@ -23,3 +39,28 @@ build-backend = "uv_build"
 
 [tool.uv_build]
 include = ["src/cyborg/default_config/**"]
+
+[tool.ruff]
+line-length = 80
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["ANN", "PGH003", "PYI"]
+
+[tool.ty.rules]
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+possibly-unresolved-reference = "warn"
+unsound-return = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config --cov=cyborg --cov-branch --cov-report=term-missing"
+
+[tool.coverage.run]
+branch = true
+source = ["cyborg"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
