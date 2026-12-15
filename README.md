@@ -113,6 +113,36 @@ passphrase: your-passphrase-here
 | `exclude` | yes | Exclude file; relative paths resolve from the config directory |
 | `passphrase` | no | Borg repository passphrase |
 
+### Pushover notifications
+
+Optional fatal-error notifications can be sent to
+[Pushover](https://pushover.net/). Add a special `[pushover]` section to
+`config.ini` (it is not a backup profile):
+
+```ini
+[pushover]
+token = your-application-api-token
+user = your-user-key
+```
+
+Create a Pushover application at https://pushover.net/apps to get the API
+`token`, and use your user key or a delivery group key for `user`. If either
+value is missing, notifications are disabled with a warning.
+
+On a fatal error, cyborg still writes the `CYBORG-ERROR--...` file in `$HOME`
+and also sends a detailed Pushover message containing the error, active config
+path, profile, destination, source and exclude paths, failing command/return
+code/stderr, alert file path, host, user, working directory, arguments, time,
+and cyborg version. Passphrases and Pushover credentials are never included in
+the diagnostic message or logs. A Pushover/network failure only prints a
+warning to stderr and does not change the normal error file or exit code `1`.
+
+Test your Pushover configuration without running a backup:
+
+```bash
+cyborg status nas --test-notification
+```
+
 The default config directory contains example exclude files (`exclude`,
 `exclude-cloud`, `exclude-nas`). Patterns follow
 [Borg's exclude syntax](https://borgbackup.readthedocs.io/en/stable/usage/help.html).
@@ -137,7 +167,8 @@ Use the `cyborg <command> <profile>` order:
 
 On fatal errors, cyborg logs the error, creates a file in `~` named
 `CYBORG-ERROR--{timestamp}--{!!!...}` so cron jobs leave a visible indicator,
-and exits with status 1.
+and exits with status 1. If `[pushover]` is configured, it also sends a detailed
+Pushover notification as described above.
 
 ## Bash completions
 

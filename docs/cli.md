@@ -9,6 +9,17 @@
 Cyborg is a Python CLI wrapper around BorgBackup. It runs backups and prunes
 using profiles defined in `config.ini`.
 
+## CONFIGURATION
+
+`config.ini` contains named backup profile sections such as `[nas]`, plus an
+optional special `[pushover]` section with `token` and `user` keys for
+Pushover fatal-error notifications. When configured, fatal errors still write
+the `CYBORG-ERROR--...` indicator file in `$HOME` and additionally send a
+detailed Pushover notification with the active config path, profile, paths,
+failing command, and host diagnostics. Credentials and passphrases are not
+included in diagnostic messages. Use
+`cyborg status PROFILE --test-notification` to send a test notification.
+
 ## OPTIONS
 
 Root options must appear before the subcommand:

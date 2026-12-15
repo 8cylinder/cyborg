@@ -12,6 +12,7 @@ from .cyborg import (
     copy_default_config,
     show_config_info,
 )
+from .notifications import NotificationError
 
 
 def config_callback(
@@ -138,9 +139,22 @@ def prune(name: str, dry_run: bool) -> None:
 
 @main.command()
 @click.argument("name")
-def status(name: str) -> None:
+@click.option(
+    "--test-notification",
+    is_flag=True,
+    default=False,
+    help="Send a test Pushover notification and exit.",
+)
+def status(name: str, test_notification: bool) -> None:
     """List archives and useful commands for profile NAME."""
     borg = Borg(backup_name=name)
+    if test_notification:
+        try:
+            borg.send_test_notification()
+        except NotificationError as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo("Test Pushover notification sent.")
+        return
     borg.status()
 
 

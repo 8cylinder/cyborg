@@ -47,6 +47,7 @@ def _make_borg(
     dry_run: str = "",
 ) -> Borg:
     borg = Borg.__new__(Borg)
+    borg.backup_name = "nas"
     borg.settings_dir = settings_dir
     borg.settings_file = os.path.join(settings_dir, "config.ini")
     borg.installed_apps = os.path.join(settings_dir, "installed-apps.txt")

@@ -7,12 +7,21 @@ import os
 import shutil
 import socket
 import subprocess
+from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, NoReturn, Optional
 
 import click
 from platformdirs import user_config_dir
+
+from .notifications import (
+    PUSHOVER_SECTION,
+    ErrorContext,
+    format_command,
+    send_error_notification,
+    send_test_notification,
+)
 
 
 class CyborgError(Exception):
@@ -55,7 +64,7 @@ def warn(msg: str) -> None:
     log(msg, msg_type="warn")
 
 
-def error(msg: str) -> NoReturn:
+def error(msg: str, context: ErrorContext | None = None) -> NoReturn:
     """Report a fatal error, leave an alert file, and raise."""
     log_error(msg)
     now = datetime.datetime.now().isoformat()
@@ -66,6 +75,20 @@ def error(msg: str) -> NoReturn:
     )
     alert_file.touch()
     alert_file.write_text(error_line)
+    effective_config = (
+        context.config_file
+        if context is not None and context.config_file is not None
+        else config_path()
+    )
+    active_context = replace(
+        context or ErrorContext(),
+        config_file=effective_config,
+        alert_file=alert_file,
+    )
+    for warning in send_error_notification(
+        msg, active_context, effective_config
+    ):
+        click.secho(warning, fg="yellow", err=True)
     raise CyborgError(msg)
 
 
@@ -182,7 +205,24 @@ def validate_config(config_dir: str) -> None:
         click.secho(f"  Parse error: {e}", fg="red")
         return
 
-    profiles = [s for s in config.sections()]
+    if config.has_section(PUSHOVER_SECTION):
+        print()
+        click.secho(f"  [{PUSHOVER_SECTION}]", bold=True)
+        pushover = config[PUSHOVER_SECTION]
+        token = pushover.get("token", "").strip().strip("\"'")
+        user = pushover.get("user", "").strip().strip("\"'")
+        if token and user:
+            click.secho(
+                f"    notifications  [{click.style('configured', fg='green')}]"
+            )
+        else:
+            click.secho(
+                "    notifications"
+                f"  [{click.style('incomplete', fg='yellow')}]"
+                " (token and user required)"
+            )
+
+    profiles = [s for s in config.sections() if s != PUSHOVER_SECTION]
     if not profiles:
         click.secho("  No profiles found in config.ini", fg="yellow")
         return
@@ -312,6 +352,7 @@ def copy_default_config() -> None:
 class Borg:
     """A backup profile loaded from config.ini."""
 
+    backup_name: str
     settings_dir: str
     settings_file: str
     installed_apps: str
@@ -327,11 +368,25 @@ class Borg:
         self, dry_run: bool = True, backup_name: str = "default"
     ) -> None:
         """Check for a running Borg process and load the profile."""
+        self.backup_name = backup_name
+        self.settings_dir = ""
+        self.settings_file = ""
+        self.installed_apps = ""
+        self.timestamp_file = ""
+        self.destination = ""
+        self.passphrase = ""
+        self.exclude_list = ""
+        self.source = []
+        self.dry_run = "--dry-run" if dry_run else ""
+
         log(f"Using backup named: {backup_name}", msg_type="info")
 
         result = run_prog(["pidof", "-sx", "borg"])
         if not result.returncode:
-            error("Borg already running, wait for it to finish.")
+            error(
+                "Borg already running, wait for it to finish.",
+                context=self._error_context(),
+            )
 
         self.settings_dir = get_config_dir()
         self.settings_file = os.path.join(self.settings_dir, "config.ini")
@@ -340,10 +395,6 @@ class Borg:
         )
         self.timestamp_file = os.path.join(self.settings_dir, "LAST-RUN")
 
-        self.dry_run = "--dry-run"
-        if not dry_run:
-            self.dry_run = ""
-
         # load settings file
         self.load_settings(backup_name)
 
@@ -351,13 +402,50 @@ class Borg:
 
         self.now = datetime.datetime.now()
 
+    def _error_context(
+        self,
+        *,
+        command: str = "",
+        return_code: int | None = None,
+        stderr: str = "",
+    ) -> ErrorContext:
+        """Build diagnostic context for a fatal error."""
+        config_file = (
+            Path(self.settings_file) if self.settings_file else config_path()
+        )
+        secrets: tuple[str, ...] = ()
+        prefix = "BORG_PASSPHRASE="
+        if self.passphrase.startswith(prefix):
+            phrase = self.passphrase[len(prefix) :]
+            if phrase:
+                secrets = (phrase,)
+        return ErrorContext(
+            profile=self.backup_name,
+            config_file=config_file,
+            destination=self.destination,
+            source=tuple(self.source),
+            exclude=self.exclude_list,
+            dry_run=bool(self.dry_run),
+            command=command,
+            return_code=return_code,
+            stderr=stderr,
+            secrets=secrets,
+        )
+
+    def send_test_notification(self) -> None:
+        """Send a Pushover test notification for this profile."""
+        send_test_notification(self._error_context(), Path(self.settings_file))
+
     def check_file(self, filename: str) -> None:
         """Raise if a local exclude file does not exist."""
         if filename.startswith("ssh://"):
             return
 
         if not os.path.exists(filename):
-            error(f"file does not exist: {filename}.")
+            error(
+                f"file does not exist: {filename}.",
+                context=self._error_context(),
+            )
 
     def load_settings(self, backup_name: str) -> None:
         """Load profile fields from config.ini."""
@@ -365,19 +453,26 @@ class Borg:
         try:
             config.read(self.settings_file)
         except configparser.ParsingError as e:
-            error(" ".join(str(e).split()))
+            error(
+                " ".join(str(e).split()),
+                context=self._error_context(),
+            )
 
         try:
             settings = config[backup_name]
         except KeyError:
             error(
                 f"{self.settings_file} does not exist or does not contain a"
-                f' "[{backup_name}]" section.'
+                f' "[{backup_name}]" section.',
+                context=self._error_context(),
             )
         try:
             destination = settings["destination"].strip("\"'")
         except KeyError as e:
-            error(f"Key not set in {self.settings_file}: {e}")
+            error(
+                f"Key not set in {self.settings_file}: {e}",
+                context=self._error_context(),
+            )
 
         self.destination = os.path.expanduser(destination)
 
@@ -394,12 +489,18 @@ class Borg:
                 exclude = os.path.join(self.settings_dir, exclude)
             self.exclude_list = exclude
         except KeyError as e:
-            error(f"Key not set in {self.settings_file}: {e}")
+            error(
+                f"Key not set in {self.settings_file}: {e}",
+                context=self._error_context(),
+            )
 
         try:
             self.source = [s.strip() for s in settings["source"].split(",")]
         except KeyError as e:
-            error(f"Key not set in {self.settings_file}: {e}")
+            error(
+                f"Key not set in {self.settings_file}: {e}",
+                context=self._error_context(),
+            )
 
     def status(self) -> None:
         """List archives in the repository and print useful commands."""
@@ -485,7 +586,14 @@ class Borg:
         if result.returncode == 1:
             warn(result.stderr)
         elif result.returncode > 1:
-            error(result.stderr)
+            error(
+                result.stderr,
+                context=self._error_context(
+                    command=format_command(cmd),
+                    return_code=result.returncode,
+                    stderr=result.stderr,
+                ),
+            )
         log("Borg backup successful")
         self.prune()
         self.save_last_run()
@@ -510,7 +618,14 @@ class Borg:
         if result.returncode == 1:
             warn(result.stderr)
         elif result.returncode > 1:
-            error(result.stderr)
+            error(
+                result.stderr,
+                context=self._error_context(
+                    command=format_command(cmd),
+                    return_code=result.returncode,
+                    stderr=result.stderr,
+                ),
+            )
         log("Borg prune successful")
 
     def extras(self) -> None:
